@@ -39,9 +39,9 @@ def apply_rotary_emb(
 
     Args:
         query (torch.Tensor): Query tensor to apply rotary embeddings.
-                              Shape: (batch_size, seqlen, n_local_heads, self.head_dim)
+                              Shape: (batch_size, seqlen, n_local_heads, head_dim)
         key (torch.Tensor): Key tensor to apply rotary embeddings.
-                              Shape: (batch_size, seqlen, n_local_kv_heads, self.head_dim)
+                              Shape: (batch_size, seqlen, n_local_kv_heads, head_dim)
         head_dim (int): Dimension of each attention head.
         max_seq_len (int): Maximum sequence length supported by model.
     Returns:
@@ -50,26 +50,45 @@ def apply_rotary_emb(
 
     _, seqlen, _, _ = query.shape
     device = query.device
-    # todo
-    #
-    # Please refer to slide 22 in https://phontron.com/class/anlp2024/assets/slides/anlp-05-transformers.pdf
-    # and Section 3 in https://arxiv.org/abs/2104.09864.
+    dtype = query.dtype
 
-    # reshape xq and xk to match the complex representation
+    # head_dim must be even for pairing (even, odd)
+    assert head_dim % 2 == 0, "head_dim must be even for RoPE"
+
+    # Compute inverse frequency for half the head dim (pairs)
+    inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, device=device).float() / head_dim))
+
+    # positions: [0, 1, 2, ..., seqlen-1]
+    positions = torch.arange(seqlen, device=device).float()
+
+    # freqs: (seqlen, head_dim/2)
+    freqs = torch.outer(positions, inv_freq)  # shape (seqlen, head_dim//2)
+
+    # compute cos and sin: both shape (seqlen, head_dim/2)
+    cos = torch.cos(freqs)
+    sin = torch.sin(freqs)
+
+    # Convert query/key into pairs (real, imag) representation:
+    # reshape last dim head_dim -> (..., head_dim/2, 2) and unbind last dim
     query_real, query_imag = query.float().reshape(query.shape[:-1] + (-1, 2)).unbind(-1)
     key_real, key_imag = key.float().reshape(key.shape[:-1] + (-1, 2)).unbind(-1)
-    # This separates each query/key vector into its odd and even indices (assuming *one-indexing*).
-    # query_real contains q_1, q_3, q_5, ... and query_imag contains q_2, q_4, q_6, ...
 
-    # First, compute the trigonometric values in the second and fourth columns in
-    # slide 22 (linked above).
+    # Broadcast cos/sin to match query_real/key_real shapes using helper
+    cos_b_q = reshape_for_broadcast(cos, query_real)  # shape (1, seqlen, 1, head_dim//2)
+    sin_b_q = reshape_for_broadcast(sin, query_real)
+    cos_b_k = reshape_for_broadcast(cos, key_real)
+    sin_b_k = reshape_for_broadcast(sin, key_real)
 
-    # Then, combine these trigonometric values with the tensors query_real, query_imag,
-    # key_real, and key_imag.
+    # Apply rotation:
+    # [x_even, x_odd] -> [x_even * cos - x_odd * sin, x_even * sin + x_odd * cos]
+    q_out_real = query_real * cos_b_q - query_imag * sin_b_q
+    q_out_imag = query_real * sin_b_q + query_imag * cos_b_q
+    k_out_real = key_real * cos_b_k - key_imag * sin_b_k
+    k_out_imag = key_real * sin_b_k + key_imag * cos_b_k
 
-    raise NotImplementedError
+    # Recombine real and imag into original last-dimension layout
+    # stack last dim and reshape back to original shape
+    query_out = torch.stack((q_out_real, q_out_imag), dim=-1).reshape(query.shape).type_as(query)
+    key_out = torch.stack((k_out_real, k_out_imag), dim=-1).reshape(key.shape).type_as(key)
 
-    query_out = None
-    key_out = None
-    # Return the rotary position embeddings for the query and key tensors
     return query_out, key_out
