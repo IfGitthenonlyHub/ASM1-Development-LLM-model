@@ -55,8 +55,9 @@ class LlamaEmbeddingClassifier(torch.nn.Module):
 		'''
 		# todo
 		_, hidden_states = self.llama(input_ids)
-		last_token_hidden_state = hidden_states[:, -1, :]
+		offsets = (input_ids != 0).sum(dim=1) - 1
+		batch_size = input_ids.shape[0]
+		last_token_hidden_state = hidden_states[torch.arange(batch_size), offsets]
 		pooled_output = self.dropout(last_token_hidden_state)
 		logits = self.classifier_head(pooled_output)
-		log_probs = F.log_softmax(logits, dim=-1)
-		return log_probs
+		return F.log_softmax(logits, dim=-1)
